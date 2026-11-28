@@ -21,12 +21,12 @@ class ScrollLoadPolicyTest {
         assertThat(policy.sample(.74, 300, true)).isEqualTo(ThumbnailLoadMode.PAUSE)
         assertThat(policy.sample(.78, 400, true)).isEqualTo(ThumbnailLoadMode.LOAD)
     }
-    @Test fun reverseScrollingAndStoppingRecoverWithoutAnotherSwipe() {
+    @Test fun stoppingFastScrollImmediatelyRestoresThumbnailLoading() {
         val policy = ScrollLoadPolicy()
         policy.sample(2.0, 0, false)
         policy.sample(1.8, 50, true)
         assertThat(policy.sample(1.4, 150, true)).isEqualTo(ThumbnailLoadMode.PAUSE)
-        policy.sample(1.4, 200, false)
-        assertThat(policy.sample(1.4, 350, false)).isEqualTo(ThumbnailLoadMode.LOAD)
+        assertThat(policy.sample(1.4, 200, false)).isEqualTo(ThumbnailLoadMode.LOAD)
+        assertThat(policy.sample(1.42, 250, true)).isEqualTo(ThumbnailLoadMode.LOAD)
     }
 }

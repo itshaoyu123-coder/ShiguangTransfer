@@ -15,8 +15,8 @@ android {
         applicationId = "app.shiguang.transfer"
         minSdk = 29
         targetSdk = 35
-        versionCode = 30
-        versionName = "0.2.26-alpha"
+        versionCode = 78
+        versionName = "0.2.74-alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }

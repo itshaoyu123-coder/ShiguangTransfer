@@ -203,9 +203,7 @@ class LumixControlClient(
                     )
                     // Never log the access reply body: it can contain a session token.
                     if (!response.isSuccessful) {
-                        return@withContext LumixResult.Failure(
-                            LumixError.ProtocolMismatch("$label HTTP ${response.code}"),
-                        )
+                        return@withContext LumixResult.Failure(LumixError.ProtocolMismatch("$label HTTP ${response.code}"))
                     }
                     LumixResult.Success(body)
                 }
@@ -253,14 +251,10 @@ class LumixControlClient(
                     )
                     logger?.logBody(url, body)
                     if (!response.isSuccessful) {
-                        return@withContext LumixResult.Failure(
-                            LumixError.ProtocolMismatch("$label HTTP ${response.code}"),
-                        )
+                        return@withContext LumixResult.Failure(LumixError.ProtocolMismatch("$label HTTP ${response.code}"))
                     }
                     if (body.contains("err_")) {
-                        return@withContext LumixResult.Failure(
-                            LumixError.ProtocolMismatch("$label rejected: ${body.take(300)}"),
-                        )
+                        return@withContext LumixResult.Failure(LumixError.ProtocolMismatch("$label rejected: ${body.take(300)}"))
                     }
                     LumixResult.Success(Unit)
                 }

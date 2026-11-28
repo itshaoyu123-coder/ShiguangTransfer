@@ -31,7 +31,7 @@ class LumixHttpProtocol(
         logger = logger,
     ),
     private val contentNumberBrowse: Boolean = true,
-) : LumixProtocol {
+) : CameraGalleryProtocol {
 
     private val transferAccessMutex = Mutex()
     private val heartbeatHttp = LumixHttpClient(baseUrl, logger = logger,
@@ -94,12 +94,17 @@ class LumixHttpProtocol(
                 LumixResult.Success(CameraModel(model = "LUMIX"))
             }
 
-            is LumixResult.Failure -> LumixResult.Failure(state.error)
+            is LumixResult.Failure -> {
+                val allMissing = listOf(info, capability, state).all {
+                    (it as? LumixResult.Failure)?.error?.message == "HTTP 404 for /cam.cgi"
+                }
+                LumixResult.Failure(if (allMissing) LumixError.PhotoEndpointUnavailable() else state.error)
+            }
         }
     }
 
     /** Refresh the model after access approval; S5M2 only answers capability then. */
-    suspend fun readModel(): CameraModel? {
+    override suspend fun readModel(): CameraModel? {
         val url = LumixEndpoints.infoCapability(baseUrl)
         val response = http.getText(url) as? LumixResult.Success ?: return null
         http.logBody(url, response.value.text)
@@ -123,9 +128,9 @@ class LumixHttpProtocol(
     }
 
     /** Browse offsets use UPnP objects, never get_content_info resource-file counts. */
-    suspend fun browseNewest(
-        resume: Boolean = false,
-        beforePage: suspend () -> Unit = {},
+    override suspend fun browseNewest(
+        resume: Boolean,
+        beforePage: suspend () -> Unit,
         onProgress: suspend (CameraBrowseProgress) -> Unit,
     ): LumixResult<List<CameraFile>> = upnp.browseNewest(
         resume = resume,
@@ -438,9 +443,9 @@ class LumixHttpProtocol(
      * directory before every queued file; if access has already expired,
      * request it again and re-enter playback.
      */
-    suspend fun prepareTransferAccess(
-        allowUserAccessRequest: Boolean = true,
-        forceReauthorize: Boolean = false,
+    override suspend fun prepareTransferAccess(
+        allowUserAccessRequest: Boolean,
+        forceReauthorize: Boolean,
     ): LumixResult<Unit> = transferAccessMutex.withLock {
         if (!forceReauthorize) {
             val firstBrowse = upnp.refreshAccess()
@@ -489,7 +494,7 @@ class LumixHttpProtocol(
 
     /** Gallery reads try the existing grant first; only an explicit 403 renews it.
      * Caller holds CameraAccessGate and owns the returned connection. */
-    suspend fun openPreviewConnection(file: CameraFile, rangeEnd: Long? = null): LumixResult<HttpURLConnection> = withContext(Dispatchers.IO) {
+    override suspend fun openPreviewConnection(file: CameraFile, rangeEnd: Long?): LumixResult<HttpURLConnection> = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         var result = openFileConnection(file, rangeStart = rangeEnd?.let { 0L }, rangeEnd = rangeEnd)
         if (result is LumixResult.Success) {
@@ -537,10 +542,10 @@ class LumixHttpProtocol(
      * Lumix client (HttpURLConnection + identity encoding) instead of OkHttp,
      * because the camera's 50001 server resets OkHttp-style connections.
      */
-    suspend fun openFileConnection(
+    override suspend fun openFileConnection(
         file: CameraFile,
-        rangeStart: Long? = null,
-        rangeEnd: Long? = null,
+        rangeStart: Long?,
+        rangeEnd: Long?,
     ): LumixResult<HttpURLConnection> = withContext(Dispatchers.IO) {
         val url = try {
             URL(LumixEndpoints.file(baseUrl, file.path))
@@ -608,7 +613,7 @@ class LumixHttpProtocol(
             ?: 0
     }
 
-    suspend fun readContentInfo(): LumixResult<String> {
+    override suspend fun readContentInfo(): LumixResult<String> {
         val url = LumixEndpoints.contentInfo(baseUrl)
         return when (val response = http.getText(url)) {
             is LumixResult.Success -> {
@@ -625,11 +630,11 @@ class LumixHttpProtocol(
      * Required because the G100D stops the Wi-Fi session if the camera's own
      * menus are touched after connecting.
      */
-    suspend fun requestCameraAccess(
-        onStatus: (String) -> Unit = {},
+    override suspend fun requestCameraAccess(
+        onStatus: (String) -> Unit,
     ): LumixResult<String?> = control.requestAccess(onStatus)
 
-    suspend fun enterPlaybackMode(): LumixResult<Unit> = control.enterPlaybackMode()
+    override suspend fun enterPlaybackMode(): LumixResult<Unit> = control.enterPlaybackMode()
 
     fun httpClient(): LumixHttpClient = http
 }

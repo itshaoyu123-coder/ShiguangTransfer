@@ -155,6 +155,35 @@ class TransferDownloader(
             name = item.fileName,
             sizeBytes = item.sizeBytes,
         )
+        val lab = session.protocol as? com.lumalink.g100d.transport.lut.LabGalleryProtocol
+        if (lab != null) {
+            try {
+                val checksum = kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    java.security.DigestOutputStream(FileOutputStream(staging), digest).use {
+                        lab.save(cameraFile, it)
+                    }
+                    validateStructure(staging, item.fileName)
+                    digest.digest().joinToString("") { "%02x".format(it) }
+                }
+                val uri = publish(staging, item)
+                repository.markCompleted(item.id, staging.length(), uri, checksum)
+                notifier.completed(item)
+                return true
+            } catch (_: CancellationException) {
+                handleCancellation(item, staging)
+                return false
+            } catch (error: IOException) {
+                repository.markFailed(item.id, error.message ?: "无法下载 Lab 原片")
+                return false
+            } finally {
+                staging.delete()
+            }
+        }
+        if (cameraFile.path.startsWith("/lab/")) {
+            repository.markFailed(item.id, "请连接到原来的 Lab 相机再导入")
+            return false
+        }
         // The previous download consumed the camera's Browse grant, so every
         // queued file must re-authorize before its own single Browse.
         val accessRefresh = session.protocol.prepareTransferAccess(forceReauthorize = true)
@@ -518,24 +547,19 @@ class TransferDownloader(
                     // Panasonic JPEGs can carry a small trailer after EOI.
                     // Accept an EOI anywhere in the final 64 KiB instead of
                     // requiring it at the literal last two bytes.
-                    val scan = minOf(length, 64L * 1024L).toInt()
+                    val scan = minOf(length, JPEG_TAIL_BYTES.toLong()).toInt()
                     val start = length - scan
                     random.seek(start)
                     val tail = ByteArray(scan)
                     random.readFully(tail)
-                    var eoi = -1
-                    for (index in 0 until tail.size - 1) {
-                        if (tail[index] == 0xFF.toByte() && tail[index + 1] == 0xD9.toByte()) {
-                            eoi = index
-                        }
-                    }
-                    if (eoi < 0) {
+                    val trailingBytes = jpegEndOffsetFromEnd(tail)
+                    if (trailingBytes == null) {
                         val hex = tail.takeLast(8).joinToString("") { "%02X".format(it) }
                         throw IOException("校验失败：JPEG 文件尾不完整（末字节 $hex）")
                     }
                     Diagnostics.info(
-                        "JPEG EOI 校验通过：offsetFromEnd=${tail.size - eoi - 2} " +
-                            "trailingBytes=${tail.size - eoi - 2}",
+                        "JPEG EOI 校验通过：offsetFromEnd=$trailingBytes " +
+                            "trailingBytes=$trailingBytes",
                     )
                 }
             }

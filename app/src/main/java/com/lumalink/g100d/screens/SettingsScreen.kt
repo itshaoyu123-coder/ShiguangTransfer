@@ -1,5 +1,4 @@
-/* Public snapshot: trailing blank-line cleanup by Shiguang contributors; LumaLink-derived, Apache-2.0. */
-package com.lumalink.g100d.screens
+﻿package com.lumalink.g100d.screens
 
 import android.os.Build
 import androidx.compose.foundation.layout.Arrangement

@@ -28,7 +28,7 @@ import com.lumalink.g100d.core.util.formatBytes
 import java.time.format.DateTimeFormatter
 
 @Composable internal fun ImportHistory(ui: TransfersUiState, connected: Boolean, onRetry: (String) -> Unit,
-    onCancel: (String) -> Unit, onDelete: (List<String>, Boolean) -> Unit, onOpenConnection: () -> Unit, listState: LazyListState, modifier: Modifier) {
+    onRetryFailed: (List<String>) -> Unit, onCancel: (String) -> Unit, onDelete: (List<String>, Boolean) -> Unit, onOpenConnection: () -> Unit, listState: LazyListState, modifier: Modifier) {
     val context = LocalContext.current
     val thumbnails = remember(context.applicationContext) { HistoryThumbnailLoader(context.applicationContext) }
     DisposableEffect(thumbnails) { onDispose { thumbnails.clear() } }
@@ -62,6 +62,18 @@ import java.time.format.DateTimeFormatter
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("${ui.activeCount} 项进行中 · 今天已导入 ${ui.completedToday} 项", fontSize = 11.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = { selecting = !selecting; selected = emptySet() }) { Text(if (selecting) "完成选择" else "选择") }
+        }
+        val newestBatch = ui.items.maxOfOrNull { it.createdAt }
+        val batch = ui.items.filter { it.createdAt == newestBatch }
+        if (batch.isNotEmpty()) Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val failed = batch.filter { it.state == TransferState.FAILED }
+            Text("最近一批 · 成功 ${batch.count { it.state == TransferState.COMPLETED }} · 失败 ${failed.size}",
+                fontSize = 11.sp, modifier = Modifier.weight(1f))
+            if (failed.isNotEmpty()) TextButton(onClick = { onRetryFailed(failed.map { it.id }) },
+                enabled = connected && ui.activeCount == 0) { Text("重试失败项", fontSize = 11.sp) }
         }
         if (selecting) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("已选 ${selected.size} 项", fontSize = 12.sp, modifier = Modifier.weight(1f))

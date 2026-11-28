@@ -1,4 +1,3 @@
-/* Modified 2026-10-30 by Shiguang Transfer contributors; derived from LumaLink progressive.3, Apache-2.0. */
 package com.lumalink.g100d
 
 import android.app.Application

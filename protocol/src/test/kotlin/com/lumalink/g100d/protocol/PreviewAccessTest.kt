@@ -7,6 +7,15 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.Test
 
 class PreviewAccessTest {
+    @Test fun distinguishesAbsentPhotoEndpointFromUnreachableCamera() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(3) { server.enqueue(MockResponse().setResponseCode(404)) }
+            server.start()
+            val result = protocol(server).handshake() as LumixResult.Failure
+            assertThat(result.error).isInstanceOf(LumixError.PhotoEndpointUnavailable::class.java)
+            assertThat(server.requestCount).isEqualTo(3)
+        }
+    }
     @Test fun boundedHeaderRangeSurvivesAccessRecovery() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(403)); server.enqueue(emptyBrowse())

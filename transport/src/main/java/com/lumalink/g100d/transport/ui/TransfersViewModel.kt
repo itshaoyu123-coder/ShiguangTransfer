@@ -1,4 +1,3 @@
-/* Modified 2026-10-30 by Shiguang Transfer contributors; derived from LumaLink progressive.3, Apache-2.0. */
 package com.lumalink.g100d.transport.ui
 
 import android.content.Context
@@ -103,6 +102,18 @@ class TransfersViewModel(
         viewModelScope.launch {
             repository.retry(id)
             TransferService.retry(appContext, id)
+        }
+    }
+
+    fun retryFailed(ids: List<String>) {
+        viewModelScope.launch {
+            var changed = false
+            for (id in ids.distinct()) {
+                if (id in deletingIds || repository.findById(id)?.state != TransferState.FAILED) continue
+                repository.retry(id)
+                changed = true
+            }
+            if (changed) TransferService.start(appContext)
         }
     }
 

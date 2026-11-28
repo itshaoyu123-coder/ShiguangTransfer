@@ -19,6 +19,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -118,21 +121,47 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     val transferMessage by transfers.actionMessage.collectAsStateWithLifecycle()
     val connected = connection is CameraConnectionState.Connected
     val busy = connection is CameraConnectionState.Connecting || connection is CameraConnectionState.Handshaking
+    var waitingPhotoWifi by rememberSaveable { mutableStateOf(false) }
     var showConnection by rememberSaveable { mutableStateOf(false) }
+    var galleryOpen by rememberSaveable { mutableStateOf(false) }
     var showQueue by rememberSaveable { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     var showAppearance by rememberSaveable { mutableStateOf(false) }
+    val wireless = androidx.lifecycle.viewmodel.compose.viewModel<com.lumalink.g100d.transport.lut.WirelessLutViewModel>()
+    val wirelessState by wireless.ui.collectAsStateWithLifecycle()
+    var officialFromTransfer by rememberSaveable { mutableStateOf(false) }
+    var lutDestination by rememberSaveable { mutableStateOf<LutDestination?>(null) }
+    var labPhotosPending by rememberSaveable { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showLicenses by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableIntStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
+    val screenScope = rememberCoroutineScope()
     var selectedGalleryDate by rememberSaveable { mutableStateOf<String?>(null) }
     var showGalleryDates by remember { mutableStateOf(false) }
-    val dateByPath = remember(ui.files, ui.captureDates) { ui.files.associate { it.path to captureDay(it, ui.captureDates) } }
+    val activeLabProtocol = (connection as? CameraConnectionState.Connected)?.session?.protocol
+        as? com.lumalink.g100d.transport.lut.LabGalleryProtocol
+    val dateFilteringAvailable = activeLabProtocol != null
+    val effectiveDate = selectedGalleryDate.takeIf { dateFilteringAvailable }
+    val dateByPath = remember(ui.files, ui.captureDates, dateFilteringAvailable) {
+        if (dateFilteringAvailable) ui.files.associate { it.path to captureDay(it, ui.captureDates) } else emptyMap()
+    }
     val baseFiles = remember(ui.files, ui.fileFilter) { ui.files.filter { !it.isDirectory && ui.fileFilter.accepts(it) } }
-    val dateCounts = remember(baseFiles, dateByPath) { baseFiles.groupingBy { dateByPath[it.path] }.eachCount() }
-    val visibleFiles = remember(baseFiles, dateByPath, selectedGalleryDate) { baseFiles.filter { matchesGalleryDate(dateByPath[it.path], selectedGalleryDate) } }
-    val gridState = rememberLazyGridState()
+    val dateCounts = remember(baseFiles, dateByPath, dateFilteringAvailable) {
+        if (dateFilteringAvailable) baseFiles.groupingBy { dateByPath[it.path] }.eachCount() else emptyMap()
+    }
+    val visibleFiles = remember(baseFiles, dateByPath, effectiveDate) {
+        if (effectiveDate == null) baseFiles else baseFiles.filter { matchesGalleryDate(dateByPath[it.path], effectiveDate) }
+    }
+    LaunchedEffect(dateFilteringAvailable) {
+        if (!dateFilteringAvailable) {
+            showGalleryDates = false
+            selectedGalleryDate = null
+        }
+    }
+    val firstCardGrid = rememberLazyGridState()
+    val secondCardGrid = rememberLazyGridState()
+    val gridState = if (activeLabProtocol?.card == 2) secondCardGrid else firstCardGrid
     val historyState = rememberLazyListState()
     val tabPager = rememberPagerState(initialPage = if (showQueue) 1 else 0) { 2 }
     var tabSwipesEnabled by remember { mutableStateOf(true) }
@@ -146,35 +175,72 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     }
     LaunchedEffect(tabPager) { snapshotFlow { tabPager.settledPage }.collect { showQueue = it == 1 } }
     var thumbnailLoadMode by remember { mutableStateOf(ThumbnailLoadMode.LOAD) }
-    val rowSpacingPx = with(LocalDensity.current) { 11.dp.toPx() }
+    var thumbnailViewport by remember { mutableStateOf(emptySet<String>()) }
+    var prefetchRow by remember { mutableStateOf(emptyList<CameraFile>()) }
+    val latestVisibleFiles by rememberUpdatedState(visibleFiles)
+    val rowSpacingPx = with(LocalDensity.current) { 7.dp.toPx() }
     var resumed by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
-    LaunchedEffect(gridState, ui.fileFilter, selectedGalleryDate, showQueue, resumed, ui.preview.file != null, rowSpacingPx) {
+    LaunchedEffect(gridState, ui.fileFilter, selectedGalleryDate, galleryOpen, showQueue, resumed, lutDestination, ui.preview.file != null, rowSpacingPx) {
         thumbnailLoadMode = ThumbnailLoadMode.LOAD
-        viewModel.updateGalleryMotion(ThumbnailLoadMode.LOAD, false, emptyList())
-        if (!resumed || showQueue || ui.preview.file != null) return@LaunchedEffect
+        thumbnailViewport = emptySet()
+        prefetchRow = emptyList()
+        val visible = resumed && galleryOpen && !showQueue && lutDestination == null && ui.preview.file == null
+        viewModel.updateGalleryMotion(ThumbnailLoadMode.LOAD, false, emptyList(), visible)
+        if (!visible) return@LaunchedEffect
         val policy = ScrollLoadPolicy()
+        var previousPosition: Double? = null
+        var direction = 1
         while (true) {
             if (tabPager.isScrollInProgress) {
                 thumbnailLoadMode = ThumbnailLoadMode.HOLD
-                viewModel.updateGalleryMotion(ThumbnailLoadMode.HOLD, true, emptyList())
+                thumbnailViewport = emptySet()
+                prefetchRow = emptyList()
+                viewModel.updateGalleryMotion(ThumbnailLoadMode.HOLD, true, emptyList(), visible = true)
                 kotlinx.coroutines.delay(50)
                 continue
             }
             val layout = gridState.layoutInfo
             val rowHeight = (layout.visibleItemsInfo.firstOrNull()?.size?.height ?: 1) + rowSpacingPx
             val position = gridState.firstVisibleItemIndex / 3 + gridState.firstVisibleItemScrollOffset / rowHeight.toDouble()
+            previousPosition?.let {
+                if (position > it) direction = 1
+                if (position < it) direction = -1
+            }
+            previousPosition = position
             val scrolling = gridState.isScrollInProgress
             val mode = policy.sample(position, android.os.SystemClock.elapsedRealtime(), scrolling)
-            viewModel.updateGalleryMotion(mode, scrolling, layout.visibleItemsInfo.mapNotNull { it.key as? String })
+            val paths = layout.visibleItemsInfo.mapNotNull { it.key as? String }
+            viewModel.updateGalleryMotion(mode, scrolling, paths, visible = true)
+            thumbnailViewport = paths.toSet()
             thumbnailLoadMode = mode
+            val edge = if (direction > 0) layout.visibleItemsInfo.maxOfOrNull { it.index }
+                else layout.visibleItemsInfo.minOfOrNull { it.index }
+            prefetchRow = if (scrolling || mode != ThumbnailLoadMode.LOAD || edge == null) emptyList()
+                else {
+                    val rowStart = (edge / 3 + direction) * 3
+                    val files = latestVisibleFiles
+                    if (rowStart in files.indices) files.subList(rowStart, minOf(rowStart + 3, files.size)).toList()
+                    else emptyList()
+                }
             kotlinx.coroutines.delay(50)
+        }
+    }
+    val canPrefetch = resumed && galleryOpen && !showQueue && lutDestination == null &&
+        ui.preview.file == null && !gridState.isScrollInProgress && !tabPager.isScrollInProgress
+    LaunchedEffect(prefetchRow, canPrefetch, queue.activeCount, activeLabProtocol) {
+        if (canPrefetch && queue.activeCount == 0 && prefetchRow.isNotEmpty()) {
+            // Give visible cells a frame to enqueue their higher-priority requests.
+            kotlinx.coroutines.delay(40)
+            viewModel.prefetchThumbnails(prefetchRow)
         }
     }
     DisposableEffect(viewModel) { onDispose { viewModel.updateGalleryMotion(ThumbnailLoadMode.LOAD, false, emptyList()) } }
     var lastBackAt by remember { mutableLongStateOf(0L) }
-    BackHandler(enabled = ui.preview.file == null && !showConnection && !showAbout && !showDiagnostics && !showLicenses && !showGalleryDates && !showAppearance) {
+    BackHandler(enabled = ui.preview.file == null && !showConnection && !showAbout && !showDiagnostics && !showLicenses && !showGalleryDates && !showAppearance && lutDestination == null) {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (showQueue) { showQueue = false; lastBackAt = 0L }
+        if (waitingPhotoWifi) { waitingPhotoWifi = false; if (!connected) viewModel.disconnect(); lastBackAt = 0L }
+        else if (showQueue) { showQueue = false; lastBackAt = 0L }
+        else if (galleryOpen) { galleryOpen = false; lastBackAt = 0L }
         else if (lastBackAt > 0 && now - lastBackAt < 2000) {
             (context as? android.app.Activity)?.moveTaskToBack(true); lastBackAt = 0L
         } else {
@@ -184,18 +250,91 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     }
     fun hasPermission(): Boolean = ContextCompat.checkSelfPermission(context,
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val photoEndpointUnavailable = (connection as? CameraConnectionState.Error)?.photoEndpointUnavailable == true
+    val labReady = wirelessState.slots.isNotEmpty()
+    fun openLabPhotos() {
+        showConnection = false
+        if (wireless.ui.value.slots.isNotEmpty()) {
+            wireless.attachGallery(viewModel::attachLab)
+            galleryOpen = true
+            showQueue = false
+        } else {
+            labPhotosPending = true
+            officialFromTransfer = false
+            lutDestination = LutDestination.CAMERA
+        }
+    }
+    fun startPhotoConnection(current: Boolean) {
+        if (wireless.ui.value.busy) {
+            screenScope.launch { snackbar.showSnackbar("相机正在处理 LUT，请稍后重试") }
+            return
+        }
+        if (wireless.reset() == true) {
+            showConnection = true
+            screenScope.launch { snackbar.showSnackbar("已退出 LUT 会话。请在相机上开启照片传输 Wi-Fi，再连接胶卷。") }
+            return
+        }
+        galleryOpen = true
+        showQueue = false
+        if (current) viewModel.useCurrentWifi() else viewModel.connect()
+    }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasPermission()) { if (pendingAction == 2) viewModel.useCurrentWifi() else viewModel.connect() }
-        else viewModel.reportPermissionDenied()
+        if (hasPermission()) {
+            if (pendingAction == 3) waitingPhotoWifi = true else startPhotoConnection(pendingAction == 2)
+        } else {
+            waitingPhotoWifi = false
+            viewModel.reportPermissionDenied()
+        }
         pendingAction = 0
     }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     fun connect(current: Boolean = false) {
-        if (hasPermission()) { if (current) viewModel.useCurrentWifi() else viewModel.connect() }
+        if (hasPermission()) startPhotoConnection(current)
         else {
             pendingAction = if (current) 2 else 1
             permissions.launch(if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
                 else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        }
+    }
+    fun openPhotosFromHome() {
+        when {
+            connected -> {
+                galleryOpen = true
+                showQueue = false
+            }
+            labReady -> openLabPhotos()
+            waitingPhotoWifi -> Unit
+            else -> {
+                waitingPhotoWifi = true
+                if (!hasPermission()) {
+                    pendingAction = 3
+                    permissions.launch(if (Build.VERSION.SDK_INT >= 33)
+                        arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+                    else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                }
+            }
+        }
+    }
+    LaunchedEffect(waitingPhotoWifi, lutDestination, pendingAction) {
+        if (!waitingPhotoWifi || lutDestination != null || pendingAction != 0 || !hasPermission() || connected || busy) return@LaunchedEffect
+        if (viewModel.useJoinedCameraWifi() || viewModel.connectSavedPhotoWifi()) return@LaunchedEffect
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        while (android.os.SystemClock.elapsedRealtime() - startedAt < 30_000) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            kotlinx.coroutines.delay(if (elapsed < 4_000) 250 else 1_000)
+            if (viewModel.useJoinedCameraWifi()) return@LaunchedEffect
+        }
+    }
+    LaunchedEffect(lutDestination, labReady, wirelessState.busy) {
+        if (lutDestination == null && labReady && !wirelessState.busy && !connected) {
+            wireless.attachGallery(viewModel::attachLab)
+        }
+    }
+    LaunchedEffect(labPhotosPending, labReady, wirelessState.busy) {
+        if (labPhotosPending && labReady && !wirelessState.busy) {
+            labPhotosPending = false
+            lutDestination = null
+            openLabPhotos()
         }
     }
     fun requestNotice() {
@@ -204,15 +343,24 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     }
     DisposableEffect(lifecycle, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_START) { resumed = true; lastBackAt = 0L; viewModel.onForeground(hasPermission()) }
+            if (event == Lifecycle.Event.ON_START) {
+                resumed = true
+                lastBackAt = 0L
+                viewModel.onForeground(lutDestination == null && !wirelessState.busy && wirelessState.pairedSsid == null && hasPermission())
+            }
             if (event == Lifecycle.Event.ON_STOP) { resumed = false; viewModel.onBackground() }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(Unit) { viewModel.onForeground(hasPermission()) }
+    LaunchedEffect(Unit) { viewModel.onForeground(lutDestination == null && !wirelessState.busy && wirelessState.pairedSsid == null && hasPermission()) }
     LaunchedEffect((connection as? CameraConnectionState.Connected)?.session?.protocol) {
         if (connected) {
+            if (waitingPhotoWifi) {
+                waitingPhotoWifi = false
+                galleryOpen = true
+                showQueue = false
+            }
             showConnection = false
             viewModel.rememberSuccessfulConnection()
             viewModel.openCameraFiles()
@@ -222,10 +370,40 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     LaunchedEffect(ui.filesLoading) { if (ui.filesLoading) requestNotice() }
     LaunchedEffect(ui.message) { ui.message?.let { viewModel.clearMessage(); snackbar.showSnackbar(it) } }
 
-    if (ui.preview.file == null) {
+    AnimatedContent(
+        targetState = lutDestination,
+        modifier = Modifier.fillMaxSize(),
+        contentKey = { it == null },
+        transitionSpec = {
+            val direction = if (targetState == null) -1 else 1
+            (fadeIn(tween(250, easing = SoftEase)) +
+                slideInHorizontally(tween(300, easing = SoftEase)) { direction * it / 12 }) togetherWith
+                (fadeOut(tween(190, easing = SoftEase)) +
+                    slideOutHorizontally(tween(260, easing = SoftEase)) { -direction * it / 16 })
+        },
+        label = "cameraSection",
+    ) { destination ->
+    if (destination != null) {
+        LutLibraryPage(
+            destination = destination,
+            beforePairing = viewModel::releasePhotoConnectionForLutPairing,
+            wireless = wireless,
+            onNavigate = {
+                officialFromTransfer = destination == LutDestination.CAMERA && it == LutDestination.OFFICIAL
+                lutDestination = it
+            },
+            onDismiss = {
+                lastBackAt = 0L
+                lutDestination = if (destination == LutDestination.OFFICIAL && officialFromTransfer)
+                    LutDestination.CAMERA else null
+                officialFromTransfer = false
+                if (lutDestination == null) labPhotosPending = false
+            },
+        )
+    } else if (ui.preview.file == null) {
     Scaffold(modifier = Modifier.atmosphere(palette), containerColor = Color.Transparent, contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
-            AnimatedVisibility(visible = !showQueue && ui.selectedPaths.isNotEmpty(),
+            AnimatedVisibility(visible = galleryOpen && !showQueue && ui.selectedPaths.isNotEmpty(),
                 enter = fadeIn(tween(220, easing = SoftEase)) + slideInVertically(tween(280, easing = SoftEase)) { it / 2 },
                 exit = fadeOut(tween(150, easing = SoftEase)) + slideOutVertically(tween(220, easing = SoftEase)) { it / 2 }) {
             Surface(color = Color.White.copy(alpha = .64f), modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), shape = RoundedCornerShape(28.dp), border = BorderStroke(1.dp, Color.White.copy(alpha = .8f)), shadowElevation = 0.dp) {
@@ -244,9 +422,24 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
         Column(Modifier.fillMaxSize().padding(padding)) {
             Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 12.dp, top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("SHIGUANG", fontSize = 10.sp, letterSpacing = 2.5.sp, fontWeight = FontWeight.SemiBold, color = Sage, modifier = Modifier.weight(1f))
+                TextButton(
+                    enabled = !busy && queue.activeCount == 0,
+                    onClick = {
+                        if (connected && galleryOpen) viewModel.refreshCameraFiles() else openPhotosFromHome()
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                ) {
+                    Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(when {
+                        connected && galleryOpen -> "刷新"
+                        connected || labReady -> "照片"
+                        else -> "重新连接"
+                    })
+                }
                 IconButton(onClick = { showAbout = true }) { Icon(Icons.Outlined.MoreHoriz, "更多", tint = Ink) }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp), verticalAlignment = Alignment.Bottom) {
+            if (galleryOpen) Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp), verticalAlignment = Alignment.Bottom) {
                 AnimatedContent(targetState = showQueue, modifier = Modifier.weight(1f),
                     transitionSpec = { (fadeIn(tween(280, easing = SoftEase)) + slideInVertically(tween(280, easing = SoftEase)) { it / 5 }) togetherWith
                         (fadeOut(tween(140, easing = SoftEase)) + slideOutVertically(tween(200, easing = SoftEase)) { -it / 5 }) }, label = "pageTitle") { history ->
@@ -257,13 +450,87 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                     Text(when { connected -> "${cameraDisplayLabel((connection as? CameraConnectionState.Connected)?.session?.model?.model)} · ${ui.accessStage.label}"; connection is CameraConnectionState.Handshaking -> "正在识别相机"; busy -> "正在连接 Wi-Fi"; ui.savedCameraName != null -> "我的相机 · 重连"; else -> "添加相机" }, fontSize = 11.sp, color = Ink)
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 15.dp), verticalAlignment = Alignment.CenterVertically) {
+            val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
+            val actionOffset by animateDpAsState(
+                targetValue = if (galleryOpen) 0.dp else (screenHeight * .075f).coerceIn(24f, 64f).dp,
+                animationSpec = tween(350, easing = SoftEase), label = "cameraActionsPosition",
+            )
+            Spacer(Modifier.height(actionOffset))
+            if (!galleryOpen) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("拾光", fontSize = 45.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                    TextButton(onClick = { showConnection = true }) {
+                        Text(if (connected || labReady) "相机已连接 · 连接详情" else "相机连接", color = Sage)
+                    }
+                }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedCard(onClick = ::openPhotosFromHome, modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = Color.White.copy(alpha = .65f))) {
+                        Column(Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(if (labReady) "相机胶卷" else "快速传照片", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = Ink)
+                            Text(if (labReady) "用当前连接预览、按日期查看和导入" else "纯 Wi-Fi · 预览和导入照片",
+                                fontSize = 12.sp, color = Muted)
+                        }
+                    }
+                    OutlinedCard(onClick = {
+                        if (waitingPhotoWifi) {
+                            waitingPhotoWifi = false
+                            if (!connected) viewModel.disconnect()
+                        }
+                        officialFromTransfer = false
+                        lutDestination = LutDestination.CAMERA
+                    }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = Color.White.copy(alpha = .65f))) {
+                        Column(Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(if (labReady) "LUT 传输" else "照片与 LUT", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, color = Ink)
+                            Text(if (labReady) "用当前连接管理机身 LUT" else "蓝牙＋Wi-Fi · 按日期查看照片、传输和管理 LUT",
+                                fontSize = 12.sp, color = Muted)
+                        }
+                    }
+                }
+            }
+            if (waitingPhotoWifi || (!connected && ui.permissionError != null && !galleryOpen)) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
+                    val failure = (connection as? CameraConnectionState.Error)?.message ?: ui.permissionError
+                    Text(failure ?: if (ui.savedCameraName == null)
+                        "请开启相机 Wi-Fi。首次使用可先在手机 Wi-Fi 设置加入相机热点，拾光会自动识别。"
+                    else "请开启相机 Wi-Fi，拾光正在等待连接。", color = Muted, fontSize = 12.sp)
+                    Row {
+                        if (failure != null) TextButton(onClick = {
+                            if (hasPermission() && !busy) {
+                                viewModel.useJoinedCameraWifi() || viewModel.connectSavedPhotoWifi()
+                            }
+                        }) { Text("重试 Wi-Fi") }
+                        TextButton(onClick = { waitingPhotoWifi = false; showConnection = true }) { Text("Wi-Fi 设置") }
+                        if (waitingPhotoWifi) TextButton(onClick = {
+                            waitingPhotoWifi = false
+                            if (!connected) viewModel.disconnect()
+                        }) { Text("取消") }
+                    }
+                }
+            }
+            if (!galleryOpen) {
+                TextButton(
+                    onClick = { galleryOpen = true; showQueue = true },
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                ) { Text("导入记录") }
+            }
+            if (galleryOpen) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { showQueue = false }, modifier = Modifier.heightIn(min = 48.dp), shape = CircleShape, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
                     Text("相机胶卷", color = if (!showQueue) Ink else Muted, fontWeight = if (!showQueue) FontWeight.Bold else FontWeight.Normal, fontSize = 16.sp)
                 }
                 TextButton(onClick = { showQueue = true }, modifier = Modifier.heightIn(min = 48.dp), shape = CircleShape, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) { Text("导入记录${if (queue.activeCount > 0) " · ${queue.activeCount}" else ""}", color = if (showQueue) Ink else Muted, fontSize = 16.sp) }
                 Spacer(Modifier.weight(1f))
-                if (connected && !showQueue) IconButton(onClick = { viewModel.refreshCameraFiles() }) { Icon(Icons.Outlined.Refresh, "重新扫描", tint = Sage) }
+                TextButton(onClick = {
+                    officialFromTransfer = false
+                    lutDestination = LutDestination.CAMERA
+                }) { Text("LUT 传输", fontSize = 12.sp) }
             }
             HorizontalPager(state = tabPager, beyondViewportPageCount = 0, userScrollEnabled = tabSwipesEnabled,
                 modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds().pointerInput(gestureEdge) {
@@ -277,7 +544,7 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                 }) { page ->
             Column(Modifier.fillMaxSize()) {
             if (page == 1) {
-                ImportHistory(queue, connected, onRetry = transfers::retry, onCancel = transfers::cancel, onDelete = transfers::deleteMany,
+                ImportHistory(queue, connected, onRetry = transfers::retry, onRetryFailed = transfers::retryFailed, onCancel = transfers::cancel, onDelete = transfers::deleteMany,
                     onOpenConnection = { showConnection = true }, listState = historyState, modifier = Modifier.weight(1f))
             } else {
                 if (connected || ui.files.isNotEmpty()) {
@@ -286,20 +553,18 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                         ui.scanPaused -> "扫描已暂停 · 已载入 ${ui.files.size} 个文件"
                         ui.preview.loading -> "正在取回预览 · 已载入 ${ui.files.size} 个文件"
                         queue.activeCount > 0 -> "正在导入 · 扫描随后继续"
-                        ui.filesLoading -> "已发现 ${ui.files.size} 个文件 · ${if (ui.scanTotal == null) "按相机顺序读取" else "继续读取更早照片"}"
+                        ui.filesLoading -> "已读 ${ui.files.size} 个文件"
                         ui.filesError != null -> "扫描暂未完成 · 已保留 ${ui.files.size} 个文件"
                         else -> "正在准备最新照片"
                     }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(status, fontSize = 12.sp, color = Muted)
-                            ui.scanTotal?.let { Text("对象进度 ${ui.scannedCount} / $it", fontSize = 11.sp, color = Muted) }
-                        }
+                        val progressText = ui.scanTotal?.takeIf { ui.filesLoading }?.let { " · ${ui.scannedCount}/$it" }.orEmpty()
+                        Text(status + progressText, fontSize = 11.sp, color = Muted,
+                            modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!ui.scanComplete && ui.files.isNotEmpty()) TextButton(onClick = {
                             if (ui.filesLoading && !ui.scanPaused) viewModel.pauseScan() else viewModel.continueScan()
                         }) { Text(if (ui.filesLoading && !ui.scanPaused) "暂停" else "继续扫描", fontSize = 11.sp) }
                     }
-                    Spacer(Modifier.height(8.dp))
                     if (ui.filesLoading && !ui.scanPaused) {
                         if (ui.scanTotal != null && ui.scanTotal!! > 0) {
                             val progress by animateFloatAsState((ui.scannedCount.toFloat() / ui.scanTotal!!).coerceIn(0f, 1f), tween(280), label = "scanProgress")
@@ -307,7 +572,7 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                         }
                         else LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp).height(2.dp))
                     }
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                         for (filter in listOf(FileFilter.ALL, FileFilter.JPG, FileFilter.RAW, FileFilter.VIDEOS)) FilterChip(selected = ui.fileFilter == filter,
                             onClick = { viewModel.setFileFilter(filter) }, label = { Text(filter.label, fontSize = 11.sp) }, shape = CircleShape,
                             colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Sage, selectedLabelColor = Color.White, containerColor = Color.White.copy(alpha = .34f), labelColor = Muted))
@@ -315,13 +580,45 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                         if (visibleFiles.isNotEmpty()) TextButton(onClick = { viewModel.toggleSelectAll(visibleFiles) }, contentPadding = PaddingValues(4.dp)) { Text("全选", fontSize = 11.sp) }
                     }
                 }
-                if (ui.files.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { showGalleryDates = true }) {
-                        Icon(Icons.Outlined.CalendarMonth, null, Modifier.size(17.dp)); Spacer(Modifier.width(6.dp))
-                        Text("拍摄日期 · " + when(selectedGalleryDate) { null -> "全部"; UNKNOWN_GALLERY_DATE -> "未知"; else -> selectedGalleryDate!! }, fontSize = 11.sp)
+                val labGallery = (connection as? CameraConnectionState.Connected)?.session?.protocol
+                    as? com.lumalink.g100d.transport.lut.LabGalleryProtocol
+                if (labGallery != null || ui.files.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (labGallery != null) {
+                            var showCards by remember { mutableStateOf(false) }
+                            Box {
+                                TextButton(onClick = { showCards = true },
+                                    enabled = queue.activeCount == 0 && !wirelessState.busy && !ui.switchingLabCard) {
+                                    if (ui.switchingLabCard) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    } else Text("SD${labGallery.card}  ▾", fontSize = 11.sp)
+                                }
+                                DropdownMenu(expanded = showCards, onDismissRequest = { showCards = false }) {
+                                    for (card in 1..2) DropdownMenuItem(
+                                        text = { Text("SD$card") },
+                                        onClick = { showCards = false; viewModel.selectLabCard(card) },
+                                    )
+                                }
+                            }
+                        }
+                        if (ui.files.isNotEmpty() && dateFilteringAvailable) {
+                            TextButton(onClick = { showGalleryDates = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                Icon(Icons.Outlined.CalendarMonth, null, Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("日期 · " + when (selectedGalleryDate) {
+                                    null -> "全部"
+                                    UNKNOWN_GALLERY_DATE -> "未知"
+                                    else -> selectedGalleryDate.toString()
+                                }, fontSize = 11.sp, maxLines = 1)
+                            }
+                        }
+                        if (ui.files.isNotEmpty()) {
+                            Spacer(Modifier.weight(1f))
+                            Text("${visibleFiles.size} 个文件", fontSize = 10.sp, color = Muted)
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text("${visibleFiles.size} 个文件", fontSize = 10.sp, color = Muted)
                 }
                 val failure = (connection as? CameraConnectionState.Error)?.message ?: ui.permissionError ?: ui.filesError ?: ui.scanWarning
                 if (failure != null) Surface(color = Color(0xFFF3E8DB), modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp), shape = RoundedCornerShape(12.dp)) {
@@ -334,10 +631,10 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                     if (ui.files.isNotEmpty()) Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text("此分类暂未发现文件", fontSize = 14.sp, color = Muted)
                     } else EmptyRoll(connected, busy || ui.filesLoading, ui.savedCameraName,
-                        onConnect = { if (ui.savedCameraName != null) connect() else showConnection = true }, modifier = Modifier.weight(1f))
+                        onConnect = ::openPhotosFromHome, modifier = Modifier.weight(1f))
                 } else {
                     LazyVerticalGrid(columns = GridCells.Fixed(3), state = gridState, contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(11.dp), modifier = Modifier.weight(1f)) {
+                        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.weight(1f)) {
                         items(visibleFiles, key = { it.path }) { file ->
                             val selected = file.path in ui.selectedPaths
                             val selectionScale by animateFloatAsState(if (selected) .98f else 1f,
@@ -345,7 +642,8 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
                             val selectionColor by animateColorAsState(if (selected) Sage else Color.Black.copy(alpha = .25f), tween(200, easing = SoftEase), label = "selectionColor")
                             val bitmap = ui.thumbnails[file.path]
                             val imageAlpha by animateFloatAsState(if (bitmap == null) 0f else 1f, tween(200, easing = SoftEase), label = "thumbnailReveal")
-                            val pageActive = tabPager.currentPage == 0 && !tabPager.isScrollInProgress && !showQueue
+                            val pageActive = lutDestination == null && tabPager.currentPage == 0 &&
+                                !tabPager.isScrollInProgress && !showQueue && file.path in thumbnailViewport
                             LaunchedEffect(file.path, ui.preview.loading, resumed, thumbnailLoadMode, pageActive) {
                                 if (resumed && pageActive && !ui.preview.loading && thumbnailLoadMode == ThumbnailLoadMode.LOAD) viewModel.requestThumbnail(file)
                                 else if (!pageActive) viewModel.releaseThumbnail(file)
@@ -387,10 +685,41 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
     }
     }
     }
-    if (showConnection) ModalBottomSheet(onDismissRequest = { showConnection = false }, containerColor = Paper) {
+    }
+    }
+    if (showConnection && lutDestination == null) ModalBottomSheet(onDismissRequest = { showConnection = false }, containerColor = Paper) {
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 26.dp).padding(bottom = 26.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("你的相机", fontSize = 27.sp, fontWeight = FontWeight.Bold)
-            Text("第一次填好 Wi-Fi，之后让拾光帮你重连。", color = Muted, fontSize = 13.sp)
+            Text("相机连接", fontSize = 27.sp, fontWeight = FontWeight.Bold)
+            val session = (connection as? CameraConnectionState.Connected)?.session
+            OutlinedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(session?.model?.model?.let(::cameraDisplayLabel) ?: ui.savedCameraName ?: "我的相机",
+                        fontWeight = FontWeight.SemiBold)
+                    Text(when {
+                        labReady -> "相机 Wi-Fi 已连接 · Lab 会话可用"
+                        connected -> "相机 Wi-Fi 已连接 · ${ui.accessStage.label}"
+                        wirelessState.pairedSsid != null -> "已取得相机热点，等待连接"
+                        busy -> "正在连接相机 Wi-Fi"
+                        else -> "尚未连接"
+                    }, fontSize = 12.sp, color = Muted)
+                    if (labReady) Text("照片和 LUT 可共用当前会话", fontSize = 12.sp, color = Muted)
+                }
+            }
+            if (photoEndpointUnavailable) {
+                Text("当前热点可尝试通过蓝牙＋Wi-Fi 打开胶卷。", fontSize = 12.sp, color = Muted)
+            }
+            if (connected || labReady) TextButton(
+                onClick = {
+                    if (wireless.reset() != null) {
+                        viewModel.disconnect()
+                        showConnection = false
+                    }
+                },
+                enabled = !wirelessState.busy && queue.activeCount == 0,
+            ) { Text("断开相机") }
+            Button(onClick = ::openLabPhotos, enabled = !wirelessState.busy && queue.activeCount == 0,
+                modifier = Modifier.fillMaxWidth()) { Text("照片与 LUT · 蓝牙＋Wi-Fi") }
+            Text("仅传照片 · 直接 Wi-Fi", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             OutlinedTextField(value = ui.ssid, onValueChange = viewModel::updateSsid, label = { Text("相机 Wi-Fi 名称（SSID）") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
             OutlinedTextField(value = ui.password, onValueChange = viewModel::updatePassword, label = { Text("Wi-Fi 密码（开放网络留空）") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
             OutlinedTextField(value = ui.baseUrl, onValueChange = viewModel::updateBaseUrl, label = { Text("相机地址") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
@@ -407,11 +736,10 @@ fun ShiguangBrowser(viewModel: ConnectViewModel, transfers: TransfersViewModel) 
             TextButton(onClick = { connect(current = true) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("已手动连好 Wi-Fi？使用当前网络", fontSize = 12.sp) }
             if (ui.savedCameraName != null) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = { viewModel.forgetSavedCamera() }) { Text("忘记相机记录", fontSize = 11.sp) }
-                if (connected) TextButton(onClick = { viewModel.disconnect(); showConnection = false }) { Text("断开连接", fontSize = 11.sp) }
             }
         }
     }
-    if (showGalleryDates) GalleryDateSheet(dateCounts, selectedGalleryDate, onSelect = { selectedGalleryDate = it; viewModel.clearGallerySelection(); showGalleryDates = false }, onDismiss = { showGalleryDates = false },
+    if (showGalleryDates && dateFilteringAvailable) GalleryDateSheet(dateCounts, selectedGalleryDate, onSelect = { selectedGalleryDate = it; viewModel.clearGallerySelection(); showGalleryDates = false }, onDismiss = { showGalleryDates = false },
         loading = ui.datesLoading, checked = ui.datesChecked, total = ui.datesTotal, message = ui.datesMessage,
         onReadDates = viewModel::readMissingDates, onStopDates = viewModel::stopDateRead)
     if (ui.preview.file != null) FullPreview(ui, onClose = viewModel::closePreview, onToggle = { viewModel.toggleSelection(ui.preview.file!!.path) }, onOriginal = viewModel::loadOriginalPreview, onRetry = viewModel::retryPreview, onPageSelected = viewModel::previewAt,

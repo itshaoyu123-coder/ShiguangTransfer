@@ -33,6 +33,7 @@ import com.lumalink.g100d.transport.session.WifiScanner
 import com.lumalink.g100d.transport.session.CameraProfileStore
 import com.lumalink.g100d.transport.transfer.TransferService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
@@ -100,6 +101,7 @@ private data class FetchedBytes(
 )
 
 data class ConnectUiState(
+    val switchingLabCard: Boolean = false,
     val accessStage: GalleryAccessStage = GalleryAccessStage.WAITING,
     val ssid: String = "",
     val password: String = "",
@@ -177,10 +179,12 @@ class ConnectViewModel(
                 _uiState.update { state -> state.copy(message = "系统未允许后台扫描，请保持应用在前台后重试") }
             }
     }
-    private val thumbnailRequests = mutableSetOf<String>()
     private var galleryScrolling = false
     private var thumbnailLoadMode = ThumbnailLoadMode.LOAD
     private var galleryViewport: List<String> = emptyList()
+    private var galleryVisible = false
+    private var yieldScanUntil = 0L
+    private var lastThumbnailTimingMs: Long? = null
     private var sessionKey: Any? = null
     // Only transfer IDs created in this camera session may update its gallery.
     // Never match old import records to a new card by name/path/size alone.
@@ -236,9 +240,11 @@ class ConnectViewModel(
                 if (key !== sessionKey) {
                     sessionKey = key
                     galleryViewport = emptyList()
+                    yieldScanUntil = 0
+                    lastThumbnailTimingMs = null
                     dateTransferFiles.clear()
                     heartbeatJob?.cancel()
-                    heartbeatJob = if (key == null) null else viewModelScope.launch {
+                    heartbeatJob = if (key !is com.lumalink.g100d.protocol.LumixHttpProtocol) null else viewModelScope.launch {
                         while (true) {
                             delay(3_000)
                             if ((!isForeground && !scanProtected) || !accessReady || CameraAccessGate.transferActive || accessRequestInFlight) continue
@@ -333,6 +339,44 @@ class ConnectViewModel(
         connectionManager.connect(ui.ssid, ui.password, ui.baseUrl)
     }
 
+    internal fun attachLab(protocol: com.lumalink.g100d.transport.lut.LabGalleryProtocol, awaitLoss: suspend () -> Unit) {
+        connectionManager.attachLab(protocol, awaitLoss)
+    }
+
+    fun selectLabCard(card: Int) {
+        val protocol = connectionManager.session.value?.protocol as? com.lumalink.g100d.transport.lut.LabGalleryProtocol ?: return
+        if (CameraAccessGate.transferActive || protocol.card == card || _uiState.value.switchingLabCard) return
+        _uiState.update { it.copy(switchingLabCard = true) }
+        viewModelScope.launch {
+            try {
+                val page = protocol.probeCard(card)
+                if (connectionManager.session.value?.protocol !== protocol || page == null) return@launch
+                protocol.activateCard(page)
+                loadDirectory("/DCIM")
+            } catch (error: java.io.IOException) {
+                if (connectionManager.session.value?.protocol === protocol) {
+                    _uiState.update { it.copy(message = "SD$card 暂时无法读取，已保留当前胶卷（${error.message}）") }
+                }
+            } finally {
+                _uiState.update { it.copy(switchingLabCard = false) }
+            }
+        }
+    }
+
+    internal fun connectSavedPhotoWifi(): Boolean {
+        val saved = profileStore.read() ?: return false
+        _uiState.update { it.copy(ssid = saved.ssid, password = saved.password, permissionError = null) }
+        manuallyDisconnected = false
+        connectionManager.connect(saved.ssid, saved.password, saved.baseUrl)
+        return true
+    }
+
+    internal fun useJoinedCameraWifi(): Boolean {
+        val ssid = connectionManager.useJoinedCameraWifi(_uiState.value.baseUrl) ?: return false
+        _uiState.update { it.copy(ssid = ssid, permissionError = null) }
+        return true
+    }
+
     fun useCurrentWifi() {
         connectionManager.useCurrentWifi(_uiState.value.baseUrl)
     }
@@ -341,11 +385,31 @@ class ConnectViewModel(
         manuallyDisconnected = true
         connectionManager.disconnect()
     }
+
+    internal enum class LutConnectionReadiness { READY, SWITCH_CAMERA_MODE, PHOTO_TRANSFER_ACTIVE }
+
+    internal fun releasePhotoConnectionForLutPairing(): LutConnectionReadiness {
+        if (CameraAccessGate.transferActive) return LutConnectionReadiness.PHOTO_TRANSFER_ACTIVE
+        val current = connection.value
+        if (current is CameraConnectionState.Connected && current.session.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) {
+            return LutConnectionReadiness.READY
+        }
+        if (current is CameraConnectionState.Connecting || current is CameraConnectionState.Handshaking ||
+            current is CameraConnectionState.Connected
+        ) {
+            manuallyDisconnected = true
+            connectionManager.disconnect(com.lumalink.g100d.transport.session.PhotoDisconnectReason.LUT_PAIRING)
+            return if (current is CameraConnectionState.Connecting) LutConnectionReadiness.READY
+                else LutConnectionReadiness.SWITCH_CAMERA_MODE
+        }
+        return LutConnectionReadiness.READY
+    }
     fun updateAutoConnect(value: Boolean) {
         _uiState.update { it.copy(autoConnect = value) }
         profileStore.read()?.let { profileStore.save(it.copy(autoConnect = value)) }
     }
     fun rememberSuccessfulConnection() {
+        if (connectionManager.session.value?.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) return
         val current = _uiState.value
         val session = connectionManager.session.value ?: return
         if (current.ssid.isBlank()) return
@@ -393,6 +457,10 @@ class ConnectViewModel(
             return
         }
         accessRecoveryAttempted = false
+        if (connectionManager.session.value?.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) {
+            loadDirectory("/DCIM")
+            return
+        }
         if (accessReady) {
             loadDirectory(_uiState.value.currentDirectory)
         } else {
@@ -431,20 +499,33 @@ class ConnectViewModel(
             }
             protectScan()
             try {
+                var loggedDirectoryDates = false
                 val result = session.protocol.browseNewest(
                     resume = resume,
                     beforePage = {
                         // A cached full-screen image does not own the camera anymore.
-                        while (_uiState.value.preview.loading || _uiState.value.scanPaused || CameraAccessGate.transferActive) {
-                            delay(100)
+                        while (_uiState.value.preview.loading || _uiState.value.scanPaused || CameraAccessGate.transferActive ||
+                            (galleryVisible && android.os.SystemClock.elapsedRealtime() < yieldScanUntil)
+                        ) {
+                            delay(50)
                         }
                         currentCoroutineContext().ensureActive()
                     },
                     onProgress = { progress ->
+                        if (!loggedDirectoryDates && progress.files.isNotEmpty()) {
+                            loggedDirectoryDates = true
+                            val dated = progress.files.count { (it.capturedAtEpochSeconds ?: 0) > 0 }
+                            Diagnostics.info("照片目录日期 ${if (session.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) "Lab" else "Wi-Fi"} $dated/${progress.files.size}")
+                        }
                         // Serialize the generation check with refresh/disconnect on Main.
                         withContext(Dispatchers.Main.immediate) {
                             if (scanGeneration == generation && connectionManager.session.value?.protocol === session.protocol) {
-                                if (progress.files.isNotEmpty()) accessReady = true
+                                if (progress.files.isNotEmpty()) {
+                                    if (galleryVisible && _uiState.value.files.isEmpty()) {
+                                        yieldScanUntil = android.os.SystemClock.elapsedRealtime() + 300
+                                    }
+                                    accessReady = true
+                                }
                                 _uiState.update { state ->
                                     state.copy(files = progress.files, scanTotal = progress.total,
                                         accessStage = if (progress.files.isNotEmpty() || progress.complete) GalleryAccessStage.READY else state.accessStage,
@@ -579,8 +660,7 @@ class ConnectViewModel(
         val needsNetwork = plan == PreviewPlan.FETCH_QUICK || plan == PreviewPlan.FETCH_ORIGINAL
         _uiState.update { it.copy(previewQueue = queue, previewIndex = index,
             preview = CameraPreviewUiState(file = file, bitmap = initialBitmap,
-                capturedAtEpochSeconds = file.capturedAtEpochSeconds ?: it.captureDates[file.path]
-                    ?: it.captureDates[file.path.substringBeforeLast('.') + ".JPG"]
+                capturedAtEpochSeconds = captureTimestamp(file, it.captureDates)
                     ?: cachedOriginal?.capturedAtEpochSeconds ?: cachedQuick?.capturedAtEpochSeconds,
                 loading = needsNetwork, original = cachedOriginal?.original == true, highQuality = cachedOriginal?.bitmap != null, originalRequested = readsOriginal,
                 totalBytes = if (readsOriginal) file.sizeBytes else 0)) }
@@ -596,30 +676,59 @@ class ConnectViewModel(
                 _uiState.update { it.copy(preview = it.preview.copy(loading = false, error = "相机未连接")) }
                 return@launch
             }
-            val fetched = CameraAccessGate.withGalleryCamera {
+            if (enhance && !original && initialBitmap != null) delay(220)
+            val queuedAt = android.os.SystemClock.elapsedRealtime()
+            var cameraAt: Long? = null
+            var qualityAt: Long? = null
+            var dataAt: Long? = null
+            var qualityBytes: FetchedBytes? = null
+            val quick = CameraAccessGate.withGalleryCamera {
+                cameraAt = android.os.SystemClock.elapsedRealtime()
                 withContext(Dispatchers.IO) {
-                    if (!enhance) thumbnailCache.get(quickPreviewKey(file))?.let { return@withContext it }
                     if (!enhance) fetchThumbnail(session, file) else {
                         if (initialBitmap == null) {
                             val quick = fetchThumbnail(session, file)
                             withContext(Dispatchers.Main.immediate) {
-                                if (previewGeneration == generation) _uiState.update { it.copy(preview = it.preview.copy(bitmap = quick?.bitmap)) }
+                                if (previewGeneration == generation && connectionManager.session.value?.protocol === session.protocol) {
+                                    _uiState.update { it.copy(preview = it.preview.copy(bitmap = quick?.bitmap)) }
+                                }
                             }
                         }
-                        val data = fetchBytes(session, qualityFile, MAX_PREVIEW_BYTES) { bytes, total ->
+                        qualityAt = android.os.SystemClock.elapsedRealtime()
+                        qualityBytes = fetchBytes(session, qualityFile, MAX_PREVIEW_BYTES) { bytes, total ->
                             withContext(Dispatchers.Main.immediate) {
                                 if (previewGeneration == generation && connectionManager.session.value?.protocol === session.protocol)
                                     _uiState.update { it.copy(preview = it.preview.copy(bytesRead = bytes, totalBytes = total)) }
                             }
                         }
-                        data?.let { bytes -> FetchedImage(bitmap = decodePreview(bytes.bytes, 2048),
-                            original = readsOriginal, capturedAtEpochSeconds = exifDate(bytes.bytes)) }
+                        dataAt = android.os.SystemClock.elapsedRealtime()
+                        null
                     }
                 }
             }
+            val data = qualityBytes
+            val fetched = if (data == null) quick else withContext(Dispatchers.Default) {
+                FetchedImage(
+                    bitmap = decodePreview(data.bytes, 2048),
+                    original = readsOriginal,
+                    capturedAtEpochSeconds = exifDate(data.bytes),
+                )
+            }
             currentCoroutineContext().ensureActive()
             if (previewGeneration != generation || connectionManager.session.value?.protocol !== session.protocol) return@launch
-            if (enhance && fetched?.bitmap != null) originalPreviewCache.put(file.path, fetched)
+            if (enhance) {
+                val finishedAt = android.os.SystemClock.elapsedRealtime()
+                val mode = if (session.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) "Lab" else "Wi-Fi"
+                val resource = if (readsOriginal) "原片" else "大缩略图"
+                val queueMs = cameraAt?.let { it - queuedAt }
+                val quickMs = cameraAt?.let { start -> qualityAt?.minus(start) }
+                val readMs = qualityAt?.let { start -> dataAt?.minus(start) }
+                val decodeMs = dataAt?.let { finishedAt - it }
+                Diagnostics.info("清晰预览耗时 $mode $resource 字节=${data?.bytes?.size ?: 0} 等待=${queueMs ?: "-"}ms " +
+                    "快速图=${quickMs ?: "-"}ms 取图=${readMs ?: "-"}ms 解码=${decodeMs ?: "-"}ms " +
+                    "成功=${fetched?.bitmap != null}")
+                if (fetched?.bitmap != null) originalPreviewCache.put(file.path, fetched)
+            }
             val capturedAt = fetched?.capturedAtEpochSeconds
             _uiState.update { state -> state.copy(
                 captureDates = if (capturedAt != null) state.captureDates + (file.path to capturedAt) else state.captureDates,
@@ -662,19 +771,30 @@ class ConnectViewModel(
     private fun cancelThumbnails() {
         thumbnailJobs.values.toList().forEach { it.cancel() }
         thumbnailJobs.clear()
-        thumbnailRequests.clear()
     }
 
-    fun updateGalleryMotion(mode: ThumbnailLoadMode, scrolling: Boolean, visiblePaths: List<String>) {
+    fun updateGalleryMotion(
+        mode: ThumbnailLoadMode,
+        scrolling: Boolean,
+        visiblePaths: List<String>,
+        visible: Boolean = false,
+    ) {
+        if (!visible) yieldScanUntil = 0
+        if (galleryVisible && galleryViewport != visiblePaths) {
+            val staying = visiblePaths.toHashSet()
+            thumbnailJobs.keys.filterNot { it in staying }.forEach { path ->
+                thumbnailJobs.remove(path)?.cancel()
+            }
+        }
+        galleryVisible = visible
         galleryScrolling = scrolling
-        if (visiblePaths.isNotEmpty()) galleryViewport = visiblePaths
+        galleryViewport = visiblePaths
         if (thumbnailLoadMode != mode && mode == ThumbnailLoadMode.PAUSE) cancelThumbnails()
         thumbnailLoadMode = mode
     }
 
     fun releaseThumbnail(file: CameraFile) {
         thumbnailJobs.remove(file.path)?.cancel()
-        thumbnailRequests.remove(file.path)
     }
 
     fun requestThumbnail(file: CameraFile) {
@@ -690,21 +810,22 @@ class ConnectViewModel(
             ) }
             return
         }
-        if (!thumbnailRequests.add(file.path)) return
+        if (file.path in thumbnailJobs) return
         val generation = scanGeneration
-        thumbnailJobs[file.path] = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val session = connectionManager.session.value ?: return@launch
-                val fetched = CameraAccessGate.withGalleryCameraWhenAvailable {
-                    // An already open full preview has priority over prefetches.
-                    if (_uiState.value.preview.loading) return@withGalleryCameraWhenAvailable null
-                    withContext(Dispatchers.IO) {
-                        thumbnailCache.get(quickPreviewKey(file))?.let { return@withContext it }
-                        fetchThumbnail(session, file)
-                    }
+                val queuedAt = android.os.SystemClock.elapsedRealtime()
+                val (fetched, waitMs, ioMs) = withContext(Dispatchers.IO) {
+                    fetchQueuedThumbnail(session, file, queuedAt)
                 } ?: return@launch
                 currentCoroutineContext().ensureActive()
                 if (scanGeneration != generation || connectionManager.session.value?.protocol !== session.protocol) return@launch
+                val finishedAt = android.os.SystemClock.elapsedRealtime()
+                if (lastThumbnailTimingMs?.let { finishedAt - it >= 10_000 } != false) {
+                    lastThumbnailTimingMs = finishedAt
+                    Diagnostics.info("缩略图耗时 排队=${waitMs}ms 读取=${ioMs}ms 总计=${finishedAt - queuedAt}ms")
+                }
                 _uiState.update {
                     it.copy(
                         thumbnails = fetched.bitmap?.let { bitmap ->
@@ -719,26 +840,73 @@ class ConnectViewModel(
                 }
             } finally {
                 // A replacement request for this path must retain its own bookkeeping.
-                if (scanGeneration == generation && thumbnailJobs[file.path] === currentCoroutineContext()[Job]) {
-                    thumbnailRequests.remove(file.path)
+                if (thumbnailJobs[file.path] === currentCoroutineContext()[Job]) {
                     thumbnailJobs.remove(file.path)
                 }
             }
         }
+        thumbnailJobs[file.path] = job
+        job.start()
     }
 
-    private suspend fun fetchThumbnail(
+    internal suspend fun prefetchThumbnails(files: List<CameraFile>) {
+        val session = connectionManager.session.value ?: return
+        val generation = scanGeneration
+        for (file in files) {
+            val key = quickPreviewKey(file)
+            if (thumbnailCache.get(key) != null) continue
+            while (galleryVisible && !galleryScrolling && !_uiState.value.preview.loading &&
+                _uiState.value.previewEnabled && scanGeneration == generation &&
+                connectionManager.session.value?.protocol === session.protocol
+            ) {
+                var attempted = false
+                val data = CameraAccessGate.withScanCamera {
+                    attempted = true
+                    if (thumbnailCache.get(key) != null ||
+                        connectionManager.session.value?.protocol !== session.protocol) return@withScanCamera null
+                    withContext(Dispatchers.IO) {
+                        fetchBytes(session, CameraFile(path = key, name = "preview.jpg", sizeBytes = 0),
+                            MAX_THUMBNAIL_BYTES, logBodyTiming = false)
+                    }
+                }
+                if (data != null) withContext(Dispatchers.Default) {
+                    if (connectionManager.session.value?.protocol === session.protocol) decodeThumbnail(session, key, data)
+                }
+                if (attempted) break
+                delay(50)
+            }
+        }
+    }
+
+    private data class ThumbnailResult(val image: FetchedImage, val waitMs: Long, val ioMs: Long)
+
+    private suspend fun fetchQueuedThumbnail(
         session: CameraSession,
         file: CameraFile,
-    ): FetchedImage? {
+        queuedAt: Long,
+    ): ThumbnailResult? {
+        val key = quickPreviewKey(file)
+        var startedAt = queuedAt
+        val data = CameraAccessGate.withGalleryCameraWhenAvailable {
+            if (_uiState.value.preview.loading) return@withGalleryCameraWhenAvailable null
+            startedAt = android.os.SystemClock.elapsedRealtime()
+            val thumb = CameraFile(path = key, name = "preview.jpg", sizeBytes = 0)
+            fetchBytes(session, thumb, MAX_THUMBNAIL_BYTES, logBodyTiming = false)
+        } ?: return null
+        val ioMs = android.os.SystemClock.elapsedRealtime() - startedAt
+        // Decode and read metadata after releasing the camera for the next operation.
+        return ThumbnailResult(decodeThumbnail(session, key, data), startedAt - queuedAt, ioMs)
+    }
+
+    private suspend fun fetchThumbnail(session: CameraSession, file: CameraFile): FetchedImage? {
         val key = quickPreviewKey(file)
         thumbnailCache.get(key)?.let { return it }
-        val thumb = CameraFile(
-            path = key,
-            name = "preview.jpg",
-            sizeBytes = 0,
-        )
+        val thumb = CameraFile(path = key, name = "preview.jpg", sizeBytes = 0)
         val data = fetchBytes(session, thumb, MAX_THUMBNAIL_BYTES) ?: return null
+        return decodeThumbnail(session, key, data)
+    }
+
+    private suspend fun decodeThumbnail(session: CameraSession, key: String, data: FetchedBytes): FetchedImage {
         val fetched = FetchedImage(
             bitmap = decodePreview(data.bytes, maxDimension = 420),
             capturedAtEpochSeconds = exifDate(data.bytes),
@@ -752,13 +920,16 @@ class ConnectViewModel(
         session: CameraSession,
         file: CameraFile,
         maxBytes: Int,
+        logBodyTiming: Boolean = true,
         onProgress: (suspend (Long, Long) -> Unit)? = null,
     ): FetchedBytes? {
+        val lab = session.protocol as? com.lumalink.g100d.transport.lut.LabGalleryProtocol
+        if (lab != null) return lab.preview(file, maxBytes)?.let { FetchedBytes(it, null) }
         val result = session.protocol.openPreviewConnection(file)
         if (result is LumixResult.Failure) return null
         val connection = (result as LumixResult.Success).value
         val started = System.nanoTime()
-        Diagnostics.info("preview-stage body-start file=${file.name}")
+        if (logBodyTiming) Diagnostics.info("preview-stage body-start file=${file.name}")
         return withConnectionCancellation(connection) { try {
             if (connection.responseCode !in 200..299) return@withConnectionCancellation null
             if (connection.contentLengthLong > maxBytes) return@withConnectionCancellation null
@@ -783,7 +954,7 @@ class ConnectViewModel(
                 }
                 out.toByteArray()
             }
-            Diagnostics.info("preview-stage body-complete file=${file.name} bytes=${bytes.size} elapsedMs=${(System.nanoTime()-started)/1_000_000}")
+            if (logBodyTiming) Diagnostics.info("preview-stage body-complete file=${file.name} bytes=${bytes.size} elapsedMs=${(System.nanoTime()-started)/1_000_000}")
             FetchedBytes(
                 bytes = bytes,
                 capturedAtEpochSeconds = lastModified
@@ -931,6 +1102,7 @@ class ConnectViewModel(
     }
 
     override fun onCleared() {
+        heartbeatJob?.cancel()
         dateJob?.cancel()
         scanGeneration++
         scanJob?.cancel()
@@ -941,6 +1113,10 @@ class ConnectViewModel(
     }
 
     fun openCameraFiles() {
+        if (connectionManager.session.value?.protocol is com.lumalink.g100d.transport.lut.LabGalleryProtocol) {
+            if (scanJob?.isActive != true) loadDirectory("/DCIM")
+            return
+        }
         // Reopening the browser must not rescan hundreds of camera items.
         // Refresh is the explicit full reload; the existing list is reused.
         if (scanJob?.isActive == true || (accessReady && _uiState.value.files.isNotEmpty())) return

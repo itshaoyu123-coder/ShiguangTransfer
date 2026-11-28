@@ -27,9 +27,10 @@ class UpnpContentDirectoryClientTest {
     fun parsesDidlItemsFromBrowseResponse() = runBlocking {
         val didl = """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
-                xmlns:dc="http://purl.org/dc/elements/1.1/">
+                xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="http://purl.org/dc/elements/1.1/">
               <item id="1" parentID="0" restricted="1">
                 <dc:title>P1000001.JPG</dc:title>
+                <meta:date>2026-11-24T11:12:13</meta:date>
                 <res protocolInfo="http-get:*:image/jpeg:*" size="12345">
                   http://192.168.54.1:50001/DCIM/100_PANA/P1000001.JPG
                 </res>
@@ -69,6 +70,9 @@ class UpnpContentDirectoryClientTest {
         assertThat(file.path).isEqualTo(
             "http://192.168.54.1:50001/DCIM/100_PANA/P1000001.JPG",
         )
+        assertThat(file.capturedAtEpochSeconds).isEqualTo(
+            java.time.LocalDateTime.parse("2026-11-24T11:12:13").atZone(java.time.ZoneId.systemDefault()).toEpochSecond(),
+        )
         assertThat(file.sizeBytes).isEqualTo(12345)
         assertThat(file.kind).isEqualTo(MediaKind.JPEG)
 
@@ -92,7 +96,7 @@ class UpnpContentDirectoryClientTest {
             </DIDL-Lite>
         """.trimIndent()
         val escaped = didl.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        val soap = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><Result>$escaped</Result></s:Body></s:Envelope>"""
+        val soap = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><Result>$escaped</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></s:Body></s:Envelope>"""
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
@@ -116,7 +120,7 @@ class UpnpContentDirectoryClientTest {
         val files = (result as LumixResult.Success).value
         assertThat(files.single().name).isEqualTo("P1002279.JPG")
         assertThat(files.single().path).isEqualTo("http://192.168.54.1:50001/DO01002279.jpg")
-        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(server.takeRequest().path).isEqualTo("/Lumix/Server0/CDS_control")
     }
 
     @Test
@@ -188,7 +192,7 @@ class UpnpContentDirectoryClientTest {
         val escaped = didl.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         server.enqueue(
             MockResponse().setBody(
-                """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><Result>$escaped</Result></s:Body></s:Envelope>""",
+                """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><Result>$escaped</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></s:Body></s:Envelope>""",
             ),
         )
 

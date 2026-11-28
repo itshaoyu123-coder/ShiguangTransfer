@@ -19,4 +19,13 @@ class NearbyDatePriorityTest {
         assertThat(nextNearbyDateFile(photos, positions, listOf("/another-card.JPG"))).isEqualTo(photos.first())
         assertThat(nextNearbyDateFile(emptyList(), positions, listOf(photos[3].path))).isNull()
     }
+
+    @Test fun labRawUsesDateAlreadyReadFromItsJpegOnTheSameCard() {
+        val jpeg = CameraFile("/lab/camera/SD1/image.1/jpg", "P100.JPG", 1)
+        val raw = CameraFile("/lab/camera/SD1/image.1/raw", "P100.RW2", 1)
+        val otherCard = raw.copy(path = "/lab/camera/SD2/image.1/raw")
+        val date = 1790812800L
+        assertThat(captureTimestamp(raw, mapOf(jpeg.path to date))).isEqualTo(date)
+        assertThat(captureTimestamp(otherCard, mapOf(jpeg.path to date))).isNull()
+    }
 }

@@ -510,7 +510,9 @@ class UpnpContentDirectoryClient(
                 )
             }
             result.use { response ->
+                val headersAt = System.nanoTime()
                 val text = response.body?.string().orEmpty()
+                val bodyAt = System.nanoTime()
                 logger?.log(
                     LumixHttpLogEntry(
                         timestamp = System.currentTimeMillis(),
@@ -540,7 +542,10 @@ class UpnpContentDirectoryClient(
                             ?.getOrNull(1)
                             ?.toIntOrNull()
                             ?: 0
-                        logger?.logBody("upnp-page-result", "start=$startIndex requested=$count returnedObjects=$numberReturned totalObjects=$totalMatches files=${parsed.value.size}")
+                        logger?.logBody("upnp-page-result",
+                            "start=$startIndex requested=$count returnedObjects=$numberReturned totalObjects=$totalMatches " +
+                                "files=${parsed.value.size} headersMs=${(headersAt - startedAt) / 1_000_000} " +
+                                "bodyMs=${(bodyAt - headersAt) / 1_000_000} parseMs=${(System.nanoTime() - bodyAt) / 1_000_000}")
                         LumixResult.Success(
                             BrowsePage(parsed.value, numberReturned, totalMatches),
                         )
@@ -743,13 +748,15 @@ class UpnpContentDirectoryClient(
         val idRegex = Regex("(?is)\\bid=\"([^\"]+)\"")
         val resRegex = Regex("(?is)<res\\b([^>]*)>(https?://[^<]+)</res>")
         val sizeRegex = Regex("(?is)\\bsize=\"(\\d+)\"")
-        val dateRegex = Regex("(?is)<dc:date[^>]*>(.*?)</dc:date>")
+        val dateRegex = Regex("(?is)<((?:[\\w.-]+:)?date)\\b[^>]*>(.*?)</\\1\\s*>")
+        val resourceDateRegex = Regex("(?i)(?:^|\\s)date\\s*=\\s*(['\"])(.*?)\\1")
         val profileRegex = Regex("(?i)PANASONIC\\.COM_PN=([^;\"]+)")
         val files = linkedMapOf<String, CameraFile>()
         itemRegex.findAll(decoded).forEach { item ->
             val itemAttributes = item.groupValues[1]
             val itemBody = item.groupValues[2]
             val objectId = idRegex.find(itemAttributes)?.groupValues?.getOrNull(1)
+            val itemDate = parseDate(dateRegex.find(itemBody)?.groupValues?.get(2))
             val resources = resRegex.findAll(itemBody).toList()
             val largePreview = resources.firstOrNull {
                 profileRegex.find(it.groupValues[1])?.groupValues?.getOrNull(1)?.uppercase() == "CAM_LRGTN"
@@ -779,14 +786,14 @@ class UpnpContentDirectoryClient(
                 if (name.isBlank()) continue
                 val size = sizeRegex.find(resAttributes)?.groupValues?.getOrNull(1)?.toLongOrNull()
                     ?: 0L
-                val date = dateRegex.find(itemBody)?.groupValues?.getOrNull(1)?.trim()
+                val date = itemDate ?: parseDate(resourceDateRegex.find(resAttributes)?.groupValues?.get(2))
                 files.putIfAbsent(
                     path,
                     CameraFile(
                         path = path,
                         name = name,
                         sizeBytes = size,
-                        capturedAtEpochSeconds = parseDate(date),
+                        capturedAtEpochSeconds = date,
                         kind = MediaKind.fromFileName(name),
                         thumbnailPath = thumbnail,
                         largePreviewPath = largePreview,

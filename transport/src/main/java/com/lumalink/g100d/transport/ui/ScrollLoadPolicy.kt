@@ -19,8 +19,14 @@ internal class ScrollLoadPolicy {
         val elapsed = now - lastTime
         lastPosition = position
         lastTime = now
+        if (!scrolling) {
+            fastSince = null
+            slowSince = null
+            mode = ThumbnailLoadMode.LOAD
+            return mode
+        }
         if (previous == null || elapsed <= 0) return mode
-        val speed = if (!scrolling) 0.0 else abs(position - previous) * 1000.0 / elapsed
+        val speed = abs(position - previous) * 1000.0 / elapsed
         when {
             speed > 3.0 -> {
                 slowSince = null

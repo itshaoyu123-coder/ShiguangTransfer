@@ -73,6 +73,8 @@ sealed class LumixError(message: String, cause: Throwable? = null) : Exception(m
         cause: Throwable? = null,
     ) : LumixError(message, cause)
     class ProtocolMismatch(message: String) : LumixError(message)
+    class PhotoEndpointUnavailable :
+        LumixError("Camera responded, but the photo transfer endpoint returned HTTP 404")
     class ReadOnlyViolation(command: String) : LumixError("Blocked non-read-only command: $command")
     class Unsupported(feature: String) : LumixError("Camera does not support: $feature")
 }
@@ -91,4 +93,20 @@ interface LumixProtocol {
     suspend fun browse(directory: String = "/DCIM"): LumixResult<List<CameraFile>>
 
     suspend fun capabilities(): Set<LumixCapability>
+}
+
+/** Browse and transfer operations used by the shared camera roll. */
+interface CameraGalleryProtocol : LumixProtocol {
+    suspend fun browseNewest(
+        resume: Boolean = false,
+        beforePage: suspend () -> Unit = {},
+        onProgress: suspend (CameraBrowseProgress) -> Unit,
+    ): LumixResult<List<CameraFile>>
+    suspend fun readModel(): CameraModel?
+    suspend fun readContentInfo(): LumixResult<String>
+    suspend fun requestCameraAccess(onStatus: (String) -> Unit = {}): LumixResult<String?>
+    suspend fun enterPlaybackMode(): LumixResult<Unit>
+    suspend fun prepareTransferAccess(allowUserAccessRequest: Boolean = true, forceReauthorize: Boolean = false): LumixResult<Unit>
+    suspend fun openPreviewConnection(file: CameraFile, rangeEnd: Long? = null): LumixResult<java.net.HttpURLConnection>
+    suspend fun openFileConnection(file: CameraFile, rangeStart: Long? = null, rangeEnd: Long? = null): LumixResult<java.net.HttpURLConnection>
 }

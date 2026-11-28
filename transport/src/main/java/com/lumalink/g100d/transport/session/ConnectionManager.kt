@@ -17,11 +17,11 @@ import com.lumalink.g100d.protocol.CameraModel
 import com.lumalink.g100d.protocol.CameraStatus
 import com.lumalink.g100d.protocol.HostGuard
 import com.lumalink.g100d.protocol.LumixEndpoints
-import com.lumalink.g100d.protocol.LumixHttpClient
 import com.lumalink.g100d.protocol.CameraSessionStore
 import com.lumalink.g100d.protocol.LumixHttpProtocol
 import com.lumalink.g100d.protocol.LumixLogger
 import com.lumalink.g100d.protocol.LumixResult
+import com.lumalink.g100d.protocol.LumixError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,8 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 data class CameraSession(
-    val protocol: LumixHttpProtocol,
-    val client: LumixHttpClient,
+    val protocol: com.lumalink.g100d.protocol.CameraGalleryProtocol,
     val model: CameraModel,
     val status: CameraStatus?,
     val baseUrl: String,
@@ -46,7 +45,14 @@ sealed interface CameraConnectionState {
     data class Connecting(val ssid: String) : CameraConnectionState
     data class Handshaking(val ssid: String) : CameraConnectionState
     data class Connected(val session: CameraSession) : CameraConnectionState
-    data class Error(val message: String) : CameraConnectionState
+    data class Error(val message: String, val photoEndpointUnavailable: Boolean = false) : CameraConnectionState
+}
+
+internal enum class PhotoDisconnectReason(val label: String) {
+    USER("手动断开图传"),
+    REPLACE_NETWORK("发起新图传连接"),
+    LUT_PAIRING("切换到 LUT 蓝牙配对"),
+    WIFI_LOST("相机热点掉线"),
 }
 
 class ConnectionManager(context: Context) {
@@ -67,10 +73,15 @@ class ConnectionManager(context: Context) {
     private var boundNetwork: Network? = null
     private var timeoutJob: Job? = null
     private var handshakeJob: Job? = null
+    private var sharedWifiWatch: Job? = null
     private var connectionGeneration = 0L
 
     private val logger = object : LumixLogger {
+        private val lastBrowseSummary = java.util.concurrent.atomic.AtomicLong(-15_000L)
+
         override fun log(entry: com.lumalink.g100d.protocol.LumixHttpLogEntry) {
+            if (entry.error == null && entry.statusCode?.let { it in 200..299 } == true &&
+                (entry.url.endsWith("/CDS_control") || entry.url.endsWith("/cam.cgi?mode=getstate"))) return
             Diagnostics.logHttp(
                 method = entry.method,
                 url = entry.url,
@@ -81,6 +92,19 @@ class ConnectionManager(context: Context) {
         }
 
         override fun logBody(url: String, body: String) {
+            when (url) {
+                "upnp-request-start", "upnp-parse", "upnp-newest", "upnp-page" -> return
+                "upnp-attempt" -> if ("-> HTTP 200" in body) return
+                "session-heartbeat" -> if (body == "result=ok") return
+                "preview-stage" -> if (body.startsWith("headers-start")) return
+                "preview-access" -> if (body.startsWith("direct=2") && "recovery=0" in body) return
+                "upnp-page-result" -> {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val previous = lastBrowseSummary.get()
+                    if (now - previous < 15_000 || !lastBrowseSummary.compareAndSet(previous, now)) return
+                }
+                else -> if (url.endsWith("/CDS_control") && body.startsWith("HTTP 200 headers:")) return
+            }
             Diagnostics.info("响应体 $url: ${body.take(1500)}")
         }
     }
@@ -93,7 +117,8 @@ class ConnectionManager(context: Context) {
     )
     @SuppressLint("MissingPermission")
     fun connect(ssid: String, password: String, baseUrl: String) {
-        disconnect()
+        if (photoConnectInProgress()) return
+        disconnect(PhotoDisconnectReason.REPLACE_NETWORK)
         val generation = connectionGeneration
 
         val cleanSsid = ssid.trim().trim('"')
@@ -167,7 +192,8 @@ class ConnectionManager(context: Context) {
                 scope.launch {
                     if (generation == connectionGeneration && network == boundNetwork) {
                         Diagnostics.warn("相机 Wi-Fi 网络丢失，自动断开")
-                        disconnect()
+                        disconnect(PhotoDisconnectReason.WIFI_LOST)
+                        _state.value = CameraConnectionState.Error("相机热点已断开，请在相机开启 Wi-Fi 后点「重新连接」。")
                     }
                 }
             }
@@ -190,7 +216,7 @@ class ConnectionManager(context: Context) {
 
         timeoutJob = scope.launch {
             delay(60_000)
-            if (_state.value is CameraConnectionState.Connecting) {
+            if (generation == connectionGeneration && _state.value is CameraConnectionState.Connecting) {
                 Diagnostics.warn("连接等待超时：系统未交付可用的相机 Wi-Fi 网络")
                 cleanupNetwork()
                 _state.value = CameraConnectionState.Error("连接超时。请确认相机处于 Wi-Fi 待连接状态。")
@@ -210,7 +236,8 @@ class ConnectionManager(context: Context) {
     )
     @SuppressLint("MissingPermission")
     fun useCurrentWifi(baseUrl: String) {
-        disconnect()
+        if (photoConnectInProgress()) return
+        disconnect(PhotoDisconnectReason.REPLACE_NETWORK)
         val cleanBaseUrl = normalizeBaseUrl(baseUrl)
         if (cleanBaseUrl == null) {
             _state.value = CameraConnectionState.Error("相机地址必须是本地地址（如 192.168.54.1）")
@@ -235,12 +262,55 @@ class ConnectionManager(context: Context) {
         bindAndHandshake(network, currentSsid, cleanBaseUrl)
     }
 
+    internal fun attachLab(protocol: com.lumalink.g100d.transport.lut.LabGalleryProtocol, awaitLoss: suspend () -> Unit) {
+        if (session.value?.protocol === protocol) return
+        disconnect(PhotoDisconnectReason.REPLACE_NETWORK)
+        val session = CameraSession(protocol, protocol.model, null, protocol.baseUrl)
+        _session.value = session
+        _state.value = CameraConnectionState.Connected(session)
+        sharedWifiWatch = scope.launch {
+            awaitLoss()
+            if (_session.value === session) disconnect(PhotoDisconnectReason.WIFI_LOST)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    internal fun useJoinedCameraWifi(baseUrl: String): String? {
+        if (photoConnectInProgress()) return null
+        val ssid = runCatching { wifiManager.connectionInfo.ssid?.trim('"') }.getOrNull() ?: return null
+        if (!Regex("^(?:LUMIX|PANASONIC|DC[-_]|S5M2|G100D|S9[-_]|GH7[-_])", RegexOption.IGNORE_CASE)
+                .containsMatchIn(ssid)) return null
+        val networks = connectivityManager.allNetworks.mapNotNull { network ->
+            val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return@mapNotNull null
+            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@mapNotNull null
+            network to (capabilities.transportInfo as? android.net.wifi.WifiInfo)?.ssid?.trim('"')
+        }
+        val network = networks.firstOrNull { it.second == ssid }?.first
+            ?: networks.singleOrNull()?.takeIf { it.second.isNullOrBlank() || it.second == "<unknown ssid>" }?.first
+            ?: return null
+        val url = normalizeBaseUrl(baseUrl) ?: return null
+        disconnect(PhotoDisconnectReason.REPLACE_NETWORK)
+        _state.value = CameraConnectionState.Connecting(ssid)
+        Diagnostics.info("使用已加入的相机热点 $ssid")
+        bindAndHandshake(network, ssid, url)
+        return ssid
+    }
+
     private var ssidHint: String? = null
+
+    private fun photoConnectInProgress(): Boolean {
+        val current = _state.value
+        val pending = current is CameraConnectionState.Connecting || current is CameraConnectionState.Handshaking
+        if (pending) Diagnostics.info("图传连接仍在进行，忽略重复请求")
+        return pending
+    }
 
     private fun bindAndHandshake(network: Network, ssid: String, baseUrl: String) {
         if (boundNetwork == network && (_state.value is CameraConnectionState.Handshaking || _state.value is CameraConnectionState.Connected)) return
         handshakeJob?.cancel()
         ssidHint = ssid
+        val generation = connectionGeneration
         handshakeJob = scope.launch {
             timeoutJob?.cancel()
             val bound = connectivityManager.bindProcessToNetwork(network)
@@ -255,7 +325,7 @@ class ConnectionManager(context: Context) {
             boundNetwork = network
             logWifiLink()
             _state.value = CameraConnectionState.Handshaking(ssid)
-            handshake(baseUrl)
+            handshake(baseUrl, generation)
         }
     }
 
@@ -296,7 +366,7 @@ class ConnectionManager(context: Context) {
         return "if=${link?.interfaceName ?: "?"} addrs=$addresses dns=$dns"
     }
 
-    private suspend fun handshake(baseUrl: String) {
+    private suspend fun handshake(baseUrl: String, generation: Long) {
         // Panasonic models do not share one AP subnet. G100D uses
         // 192.168.54.1; several LUMIX Sync bodies use 192.168.11.1 or
         // 192.168.1.1. Try the user's address first, then common fallbacks.
@@ -309,21 +379,34 @@ class ConnectionManager(context: Context) {
         var lastError: String? = null
 
         for (candidate in candidates) {
+            if (generation != connectionGeneration) return
             CameraSessionStore.clear()
             val protocol = LumixHttpProtocol(candidate, logger = logger)
             val timeout = if (candidate == baseUrl) 20_000L else 8_000L
             val result = withTimeoutOrNull(timeout) { protocol.handshake() }
+            if (generation != connectionGeneration) return
             if (result == null) {
                 lastError = "${candidate.removePrefix("http://")} 无响应"
                 continue
             }
             if (result is LumixResult.Failure) {
+                if (candidate == baseUrl && result.error is LumixError.PhotoEndpointUnavailable) {
+                    cleanupNetwork()
+                    _state.value = CameraConnectionState.Error(
+                        "相机热点已连上，照片传输模式未开启。请在相机结束当前 Wi-Fi 连接，" +
+                            "可以改用 Lab 连接，或在相机上切换到「用智能手机控制」。",
+                        photoEndpointUnavailable = true,
+                    )
+                    Diagnostics.warn("照片握手：已确认相机响应，三个 cam.cgi 请求均为 HTTP 404")
+                    return
+                }
                 lastError = result.error.message ?: "未知协议错误"
                 continue
             }
             if (result is LumixResult.Success) {
                 val status = withTimeoutOrNull(8_000) { protocol.readStatus() }
                     ?.let { if (it is LumixResult.Success) it.value else null }
+                if (generation != connectionGeneration) return
                 val resolvedModel = if (result.value.model == "LUMIX") {
                     modelFromSsid(ssidHint) ?: result.value
                 } else {
@@ -331,7 +414,6 @@ class ConnectionManager(context: Context) {
                 }
                 val session = CameraSession(
                     protocol = protocol,
-                    client = protocol.httpClient(),
                     model = resolvedModel,
                     status = status,
                     baseUrl = candidate,
@@ -360,9 +442,16 @@ class ConnectionManager(context: Context) {
         Diagnostics.info("已更新相机型号：${model.model}")
     }
 
-    fun disconnect() {
+    internal fun disconnect(reason: PhotoDisconnectReason = PhotoDisconnectReason.USER) {
+        val previous = _state.value
         connectionGeneration++
-        Diagnostics.info("断开相机会话")
+        val stage = when (previous) {
+            is CameraConnectionState.Connecting -> "等待系统加入热点"
+            is CameraConnectionState.Handshaking -> "图传握手"
+            is CameraConnectionState.Connected -> "图传已连接"
+            else -> null
+        }
+        if (stage != null) Diagnostics.info("断开相机会话（${reason.label}，原阶段：$stage）")
         ssidHint = null
         CameraSessionStore.clear()
         timeoutJob?.cancel()
@@ -375,6 +464,8 @@ class ConnectionManager(context: Context) {
     }
 
     private fun cleanupNetwork() {
+        sharedWifiWatch?.cancel()
+        sharedWifiWatch = null
         callback?.let { networkCallback ->
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
         }
